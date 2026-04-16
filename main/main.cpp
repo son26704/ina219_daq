@@ -30,9 +30,9 @@ constexpr uint8_t INA219_REG_POWER = 0x03;
 constexpr uint8_t INA219_REG_CURRENT = 0x04;
 constexpr uint8_t INA219_REG_CALIBRATION = 0x05;
 
+// Cấu hình 12-bit ADC, đo Bus + Shunt (Mất ~1.06ms cho 1 phép đo)
 constexpr uint16_t INA219_CONFIG_FAST_CONTINUOUS = 0x399F;
 constexpr uint16_t INA219_CALIB_32V_2A = 4096;
-constexpr int64_t SAMPLE_PERIOD_US = 1000;
 }
 
 static esp_err_t i2c_init()
@@ -61,11 +61,10 @@ static esp_err_t ina219_write_reg16(uint8_t reg, uint16_t value)
 static esp_err_t ina219_read_reg16(uint8_t reg, uint16_t *value)
 {
     uint8_t raw[2] = {0, 0};
-    ESP_RETURN_ON_FALSE(value != nullptr, ESP_ERR_INVALID_ARG, TAG, "null value pointer");
+    ESP_RETURN_ON_FALSE(value != nullptr, ESP_ERR_INVALID_ARG, TAG, "null pointer");
     ESP_RETURN_ON_ERROR(
         i2c_master_write_read_device(I2C_PORT, INA219_ADDR, &reg, 1, raw, sizeof(raw), pdMS_TO_TICKS(20)),
-        TAG,
-        "i2c read failed");
+        TAG, "i2c read failed");
     *value = static_cast<uint16_t>((raw[0] << 8) | raw[1]);
     return ESP_OK;
 }
@@ -73,24 +72,17 @@ static esp_err_t ina219_read_reg16(uint8_t reg, uint16_t *value)
 static esp_err_t ina219_init()
 {
     ESP_RETURN_ON_ERROR(ina219_write_reg16(INA219_REG_CONFIG, INA219_CONFIG_FAST_CONTINUOUS), TAG, "config failed");
-    ESP_RETURN_ON_ERROR(ina219_write_reg16(INA219_REG_CALIBRATION, INA219_CALIB_32V_2A), TAG, "calibration failed");
+    ESP_RETURN_ON_ERROR(ina219_write_reg16(INA219_REG_CALIBRATION, INA219_CALIB_32V_2A), TAG, "calib failed");
     return ESP_OK;
 }
 
 static esp_err_t ina219_read_power(float *bus_v, float *current_ma, float *power_mw)
 {
-    uint16_t bus_raw = 0;
-    uint16_t current_raw = 0;
-    uint16_t power_raw = 0;
+    uint16_t bus_raw = 0, current_raw = 0, power_raw = 0;
 
-    ESP_RETURN_ON_FALSE(bus_v != nullptr && current_ma != nullptr && power_mw != nullptr,
-                        ESP_ERR_INVALID_ARG,
-                        TAG,
-                        "null output pointer");
-
-    ESP_RETURN_ON_ERROR(ina219_read_reg16(INA219_REG_BUS_VOLTAGE, &bus_raw), TAG, "read bus voltage failed");
-    ESP_RETURN_ON_ERROR(ina219_read_reg16(INA219_REG_CURRENT, &current_raw), TAG, "read current failed");
-    ESP_RETURN_ON_ERROR(ina219_read_reg16(INA219_REG_POWER, &power_raw), TAG, "read power failed");
+    ESP_RETURN_ON_ERROR(ina219_read_reg16(INA219_REG_BUS_VOLTAGE, &bus_raw), TAG, "bus fail");
+    ESP_RETURN_ON_ERROR(ina219_read_reg16(INA219_REG_CURRENT, &current_raw), TAG, "current fail");
+    ESP_RETURN_ON_ERROR(ina219_read_reg16(INA219_REG_POWER, &power_raw), TAG, "power fail");
 
     *bus_v = static_cast<float>((bus_raw >> 3) * 4) / 1000.0f;
     *current_ma = static_cast<float>(static_cast<int16_t>(current_raw)) * 0.1f;
@@ -101,46 +93,29 @@ static esp_err_t ina219_read_power(float *bus_v, float *current_ma, float *power
 static void daq_task(void *arg)
 {
     (void)arg;
-    int64_t next_sample_us = esp_timer_get_time();
 
     while (true)
     {
-        const int64_t now_us = esp_timer_get_time();
-        if (now_us < next_sample_us)
-        {
-            esp_rom_delay_us(static_cast<uint32_t>(next_sample_us - now_us));
-        }
-
         const int64_t timestamp_us = esp_timer_get_time();
-        float bus_v = 0.0f;
-        float current_ma = 0.0f;
-        float power_mw = 0.0f;
+        float bus_v = 0.0f, current_ma = 0.0f, power_mw = 0.0f;
+        
         const int feature_state = gpio_get_level(SYNC_FEATURE_GPIO);
         const int infer_state = gpio_get_level(SYNC_INFER_GPIO);
 
         if (ina219_read_power(&bus_v, &current_ma, &power_mw) == ESP_OK)
         {
+            // Quá trình in log này sẽ tự động chặn vòng lặp khoảng ~3ms (do UART 115200)
             printf("%lld,%.4f,%.4f,%.4f,%d,%d\n",
                    static_cast<long long>(timestamp_us),
-                   bus_v,
-                   current_ma,
-                   power_mw,
-                   feature_state,
-                   infer_state);
+                   bus_v, current_ma, power_mw, feature_state, infer_state);
         }
         else
         {
             printf("%lld,nan,nan,nan,%d,%d\n",
-                   static_cast<long long>(timestamp_us),
-                   feature_state,
-                   infer_state);
+                   static_cast<long long>(timestamp_us), feature_state, infer_state);
         }
 
-        next_sample_us += SAMPLE_PERIOD_US;
-        if (next_sample_us < timestamp_us)
-        {
-            next_sample_us = timestamp_us + SAMPLE_PERIOD_US;
-        }
+        esp_rom_delay_us(1000); 
     }
 }
 
